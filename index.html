@@ -68,7 +68,7 @@ main{min-width:0;padding:28px 34px 50px}.topbar{display:flex;align-items:center;
 </div>
 <div id="modalRoot"></div><div id="toast" class="toast hidden"></div>
 <input id="filePicker" type="file" multiple hidden>
-<input id="restorePicker" type="file" accept=".json,application/json" hidden>
+<input id="restorePicker" type="file" accept=".plamo,.json,application/json,application/octet-stream" hidden>
 <input id="workImportPicker" type="file" accept=".json,application/json" hidden>
 <input id="workReplacePicker" type="file" hidden>
 <input id="attachmentPicker" type="file" multiple hidden>
@@ -234,31 +234,81 @@ async function backup(){
  if(btn){btn.disabled=true;btn.textContent='バックアップ作成中…'}
  if(settingsBtn)settingsBtn.disabled=true;
  try{
-   const data={app:'MY WORKS LIBRARY',version:2,exportedAt:new Date().toISOString(),projects,works:[]};
-   for(let i=0;i<works.length;i++){
-     const w=works[i];
+   // 添付ファイル本体はBase64化せず、Blobのまま1つのバックアップファイルに格納する
+   const fileParts=[],fileEntries=[];
+   const addFile=(blob)=>{
+     if(!blob || typeof blob.slice!=='function' || typeof blob.size!=='number') throw new Error('バックアップ対象のファイルデータが見つかりません');
+     const index=fileParts.length;
+     fileParts.push(blob);
+     fileEntries.push({size:blob.size,type:blob.type||'application/octet-stream'});
+     return index;
+   };
+   const savedWorks=[];
+   for(const w of works){
      const {blob,...meta}=w;
      const attachments=[];
      for(const a of (w.attachments||[])){
        const {blob:ab,...am}=a;
-       attachments.push({...am,blobData:await blobToBase64(ab)});
+       attachments.push({...am,blobIndex:addFile(ab)});
      }
-     data.works.push({...meta,blobData:await blobToBase64(blob),attachmentsData:attachments});
+     savedWorks.push({...meta,blobIndex:addFile(blob),attachmentsData:attachments});
    }
-   const json=JSON.stringify(data);
-   const backupBlob=new Blob([json],{type:'application/json;charset=utf-8'});
+   const manifest={app:'MY WORKS LIBRARY',version:3,format:'PLAMO-BINARY-BACKUP',exportedAt:new Date().toISOString(),projects,works:savedWorks,files:fileEntries};
+   const manifestBytes=new TextEncoder().encode(JSON.stringify(manifest));
+   if(manifestBytes.byteLength>0xffffffff)throw new Error('管理情報が大きすぎます');
+   const header=new Uint8Array(8);
+   header.set([80,76,66,51],0); // PLB3
+   new DataView(header.buffer).setUint32(4,manifestBytes.byteLength,false);
+   const backupBlob=new Blob([header,manifestBytes,...fileParts],{type:'application/octet-stream'});
    const date=new Date().toISOString().slice(0,10);
-   downloadBlob(backupBlob,'my-works-library-backup-'+date+'.json');
+   downloadBlob(backupBlob,'my-works-library-backup-'+date+'.plamo');
    toast('バックアップを書き出しました');
  }catch(err){
    console.error('Backup export failed:',err);
-   alert('バックアップを書き出せませんでした。ファイルデータの欠損、または保存データの容量が大きすぎる可能性があります。詳細はブラウザのコンソールを確認してください。');
+   alert('バックアップを書き出せませんでした。保存データの欠損、またはブラウザの空きメモリ不足の可能性があります。詳細はブラウザのコンソールを確認してください。');
  }finally{
    if(btn){btn.disabled=false;btn.textContent=oldLabel||'⇧　バックアップを書き出す'}
    if(settingsBtn)settingsBtn.disabled=false;
  }
 }
-async function restore(file){try{const data=JSON.parse(await file.text());if(data.app!=='MY WORKS LIBRARY'||!Array.isArray(data.projects)||!Array.isArray(data.works))throw Error('形式が違います');if(!confirm(`${data.projects.length} プロジェクト、${data.works.length} 作品を復元します。既存データと同じIDは上書きされます。続けますか？`))return;for(const p of data.projects)await put('projects',p);for(const w of data.works){const blob=base64ToBlob(w.blobData,w.mime);const attachments=[];for(const a of (w.attachmentsData||[])){const {blobData:ab,...am}=a;attachments.push({...am,blob:base64ToBlob(ab,am.mime)})}const {blobData,attachmentsData,...meta}=w;await put('works',{...meta,blob,attachments})}await refresh();toast('バックアップを復元しました')}catch(e){console.error(e);alert('バックアップを読み込めませんでした。ファイル形式や内容を確認してください。')}}
+async function restore(file){
+ try{
+   const magic=new Uint8Array(await file.slice(0,4).arrayBuffer());
+   const isBinary=magic.length===4&&magic[0]===80&&magic[1]===76&&magic[2]===66&&magic[3]===51;
+   if(isBinary){
+     const head=new Uint8Array(await file.slice(0,8).arrayBuffer());
+     if(head.length!==8)throw Error('バックアップヘッダーが不正です');
+     const manifestLength=new DataView(head.buffer,head.byteOffset,head.byteLength).getUint32(4,false);
+     const manifestStart=8,manifestEnd=manifestStart+manifestLength;
+     if(manifestEnd>file.size)throw Error('バックアップファイルが途中で切れています');
+     const data=JSON.parse(await file.slice(manifestStart,manifestEnd).text());
+     if(data.app!=='MY WORKS LIBRARY'||data.format!=='PLAMO-BINARY-BACKUP'||!Array.isArray(data.projects)||!Array.isArray(data.works)||!Array.isArray(data.files))throw Error('バックアップ形式が違います');
+     if(!confirm(`${data.projects.length} プロジェクト、${data.works.length} 作品を復元します。既存データと同じIDは上書きされます。続けますか？`))return;
+     const blobs=[];let offset=manifestEnd;
+     for(const entry of data.files){
+       const size=Number(entry.size);
+       if(!Number.isSafeInteger(size)||size<0||offset+size>file.size)throw Error('添付ファイルのデータが不完全です');
+       blobs.push(file.slice(offset,offset+size,entry.type||'application/octet-stream'));
+       offset+=size;
+     }
+     const getBlob=(index)=>{if(!Number.isInteger(index)||index<0||index>=blobs.length)throw Error('添付ファイルの参照先が不正です');return blobs[index]};
+     for(const project of data.projects)await put('projects',project);
+     for(const w of data.works){
+       const {blobIndex,attachmentsData,...meta}=w;
+       const attachments=(attachmentsData||[]).map(a=>{const {blobIndex:ai,...am}=a;return {...am,blob:getBlob(ai)}});
+       await put('works',{...meta,blob:getBlob(blobIndex),attachments});
+     }
+   }else{
+     // 以前のversion 2 JSONバックアップも引き続き復元可能
+     const data=JSON.parse(await file.text());
+     if(data.app!=='MY WORKS LIBRARY'||!Array.isArray(data.projects)||!Array.isArray(data.works))throw Error('形式が違います');
+     if(!confirm(`${data.projects.length} プロジェクト、${data.works.length} 作品を復元します。既存データと同じIDは上書きされます。続けますか？`))return;
+     for(const p of data.projects)await put('projects',p);
+     for(const w of data.works){const blob=base64ToBlob(w.blobData,w.mime);const attachments=[];for(const a of (w.attachmentsData||[])){const {blobData:ab,...am}=a;attachments.push({...am,blob:base64ToBlob(ab,am.mime)})}const {blobData,attachmentsData,...meta}=w;await put('works',{...meta,blob,attachments})}
+   }
+   await refresh();toast('バックアップを復元しました');
+ }catch(e){console.error(e);alert('バックアップを読み込めませんでした。ファイル形式や内容を確認してください。')}
+}
 function settings(){modal(`<h2>設定・データ管理</h2><div class="panel" style="padding:15px;margin-bottom:12px;box-shadow:none"><strong>保存先について</strong><p class="muted" style="font-size:13px;line-height:1.7">プラモの写真・資料と管理情報は、このブラウザのIndexedDBに保存されます。同じ端末・同じブラウザで利用してください。ブラウザデータの削除や端末故障に備え、定期的にバックアップを保存してください。</p></div><div class="detail-grid"><div class="detail-item"><label>プロジェクト数</label><div>${projects.length}</div></div><div class="detail-item"><label>作品数</label><div>${works.length}</div></div><div class="detail-item"><label>登録ファイル合計</label><div>${fmtSize(works.reduce((a,w)=>a+(w.size||0),0))}</div></div><div class="detail-item"><label>データベース</label><div>IndexedDB / v1</div></div></div><div class="modal-actions"><button class="danger" id="clearAll">全データを削除</button><div class="right-actions"><button class="secondary" id="settingsBackup">バックアップを書き出す</button><button class="secondary" id="settingsRestore">バックアップを復元</button><button id="settingsClose">閉じる</button></div></div>`);$('settingsClose').onclick=closeModal;$('settingsBackup').onclick=()=>{closeModal();backup()};$('settingsRestore').onclick=()=>{closeModal();$('restorePicker').click()};$('clearAll').onclick=async()=>{if(confirm('すべてのプロジェクト・作品・ファイルを完全に削除します。この操作は取り消せません。')){await new Promise(r=>{const tx=db.transaction(['projects','works'],'readwrite');tx.objectStore('projects').clear();tx.objectStore('works').clear();tx.oncomplete=r});closeModal();await refresh();toast('すべてのデータを削除しました')}}}
 document.querySelectorAll('.nav button').forEach(b=>b.onclick=()=>showPage(b.dataset.page));
 document.querySelectorAll('[data-goto]').forEach(b=>b.onclick=()=>showPage(b.dataset.goto));
